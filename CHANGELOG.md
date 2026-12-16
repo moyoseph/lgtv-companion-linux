@@ -5,7 +5,13 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+- **`lgtvc setup pair --host` now writes the config file.** Pairing stored the
+  session key but never added the device to `config.json`, so a fresh system
+  install left `lgtvc-daemon` with no config to load and the unit crash-looped
+  on `FileNotFoundError`. `pair` now creates the config, or adds the device to
+  an existing one, at the system path when run as root and the user path
+  otherwise.
 
 ## [0.2.8] — 2026-10-06
 
