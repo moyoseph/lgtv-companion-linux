@@ -204,6 +204,36 @@ def test_cmd_pair_with_host_pairs_and_enables_wol(monkeypatch, tmp_path, capsys)
     assert any("wolwowlOnOff" in json.dumps(alert) for alert in tv.luna_calls)
 
 
+def test_cmd_pair_with_host_writes_config_when_missing(monkeypatch, tmp_path, capsys):
+    target = tmp_path / "cfg" / "config.json"
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    monkeypatch.setattr(config_mod, "user_config_path", lambda: target)
+    with _ThreadTv() as tv:
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        rc = setup_cmds.cmd_pair(SimpleNamespace(host="127.0.0.1", device="tv1"))
+    assert rc == 0
+    assert f"wrote {target}" in capsys.readouterr().out
+    cfg = config_mod.load(target)
+    assert cfg.device("tv1") is not None
+    assert cfg.device("tv1").host == "127.0.0.1"
+
+
+def test_cmd_pair_with_host_adds_device_to_existing_config(monkeypatch, tmp_path):
+    cfg = config_mod.Config(devices=[config_mod.DeviceConfig(
+        id="livingroom", host="192.168.1.10", ssl=False)])
+    cfg_path = tmp_path / "config.json"
+    config_mod.save(cfg, cfg_path)
+    monkeypatch.setattr(config_mod, "find_config", lambda: cfg_path)
+    with _ThreadTv() as tv:
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        rc = setup_cmds.cmd_pair(SimpleNamespace(host="127.0.0.1", device="tv2"))
+    assert rc == 0
+    loaded = config_mod.load(cfg_path)
+    assert loaded.device("livingroom").host == "192.168.1.10"
+    assert loaded.device("tv2") is not None
+    assert loaded.device("tv2").host == "127.0.0.1"
+
+
 def test_cmd_pair_uses_configured_device(monkeypatch, tmp_path):
     cfg = config_mod.Config(devices=[config_mod.DeviceConfig(
         id="livingroom", host="127.0.0.1", ssl=False)])
