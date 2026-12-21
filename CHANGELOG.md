@@ -5,6 +5,10 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.2.9] — 2026-12-21
+
 ### Fixed
 - **`lgtvc setup pair --host` now writes the config file.** Pairing stored the
   session key but never added the device to `config.json`, so a fresh system
