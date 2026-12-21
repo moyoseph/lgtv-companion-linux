@@ -11,7 +11,25 @@ to [Semantic Versioning](https://semver.org/).
   install left `lgtvc-daemon` with no config to load and the unit crash-looped
   on `FileNotFoundError`. `pair` now creates the config, or adds the device to
   an existing one, at the system path when run as root and the user path
-  otherwise.
+  otherwise. (Thanks @Beehtrix, #27.)
+- **Pairing records the TV's MAC address**, so Wake-on-LAN works without editing
+  the config. It asks the TV (wired and Wi-Fi; the connected interface first)
+  and falls back to the kernel's ARP table. A MAC already in the config is kept.
+- **A key saved by `sudo lgtvc setup pair` after the daemon has run is now
+  readable by the daemon.** systemd had already handed the state directory to
+  the service user and doesn't re-chown files added later, so the new key stayed
+  root-only. Pairing and the import commands now give it the directory's owner.
+- **Pairing no longer crashes on TVs that refuse the "Turn on via network"
+  setting** (older webOS). It prints how to turn the setting on by hand instead.
+- **Power-on after resume no longer fails instantly with "connection lost"**
+  (#20). A connection opened before a suspend could still read as connected
+  after wake, so the power-on reused the dead socket and skipped the retry and
+  Wake-on-LAN loop. Connections that predate a suspend are now dropped and
+  re-opened, and a failed power-off closes its session.
+
+### Docs
+- Troubleshooting: Wi-Fi PCs whose TV stays on at suspend should enable
+  `daemon_power_events` (#20).
 
 ## [0.2.8] — 2026-10-06
 

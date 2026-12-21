@@ -569,3 +569,146 @@ def test_hidraw_scan_no_nodes(monkeypatch, capsys):
     monkeypatch.setattr("glob.glob", lambda pat: [])
     assert sc.cmd_hidraw_scan(SimpleNamespace(seconds=0.0)) == 0
     assert "no /dev/hidraw" in capsys.readouterr().out
+
+
+def _pair_fresh(monkeypatch, tmp_path, configure_tv=lambda tv: None):
+    """Pair a new 'tv1' with no existing config; returns (rc, config)."""
+    target = tmp_path / "cfg" / "config.json"
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    monkeypatch.setattr(config_mod, "user_config_path", lambda: target)
+    monkeypatch.setattr(setup_cmds, "PROC_ARP", tmp_path / "no-arp")
+    with _ThreadTv() as tv:
+        configure_tv(tv)
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        rc = setup_cmds.cmd_pair(SimpleNamespace(host="127.0.0.1", device="tv1"))
+    return rc, config_mod.load(target)
+
+
+def test_cmd_pair_records_the_tvs_mac_connected_interface_first(monkeypatch, tmp_path):
+    def tv_reports(tv):
+        tv.network_info = {
+            "wiredInfo": {"state": "disconnected", "macAddress": "A8:23:FE:00:00:01"},
+            "wifiInfo": {"state": "connected", "macAddress": "a8-23-fe-00-00-02"},
+        }
+    rc, cfg = _pair_fresh(monkeypatch, tmp_path, tv_reports)
+    assert rc == 0
+    assert cfg.device("tv1").mac == ["a8:23:fe:00:00:02", "a8:23:fe:00:00:01"]
+
+
+def test_cmd_pair_falls_back_to_the_arp_table_for_the_mac(monkeypatch, tmp_path):
+    arp = tmp_path / "arp"
+    arp.write_text(
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "127.0.0.2        0x1         0x2         11:22:33:44:55:66     *        eth0\n"
+        "127.0.0.1        0x1         0x0         00:00:00:00:00:00     *        eth0\n"
+        "127.0.0.1        0x1         0x2         a8:23:fe:00:00:09     *        eth0\n")
+    target = tmp_path / "cfg" / "config.json"
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    monkeypatch.setattr(config_mod, "user_config_path", lambda: target)
+    monkeypatch.setattr(setup_cmds, "PROC_ARP", arp)
+    with _ThreadTv() as tv:
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        assert setup_cmds.cmd_pair(
+            SimpleNamespace(host="127.0.0.1", device="tv1")) == 0
+    assert config_mod.load(target).device("tv1").mac == ["a8:23:fe:00:00:09"]
+
+
+def test_cmd_pair_without_a_mac_says_how_to_add_one(monkeypatch, tmp_path, capsys):
+    rc, cfg = _pair_fresh(monkeypatch, tmp_path)
+    assert rc == 0
+    assert cfg.device("tv1").mac == []
+    assert "couldn't read the TV's MAC address" in capsys.readouterr().out
+
+
+def test_cmd_pair_keeps_a_configured_mac(monkeypatch, tmp_path):
+    cfg = config_mod.Config(devices=[config_mod.DeviceConfig(
+        id="tv1", host="127.0.0.1", ssl=False, mac=["00:11:22:33:44:55"])])
+    cfg_path = tmp_path / "config.json"
+    config_mod.save(cfg, cfg_path)
+    monkeypatch.setattr(config_mod, "find_config", lambda: cfg_path)
+    with _ThreadTv() as tv:
+        tv.network_info = {"wiredInfo": {"macAddress": "a8:23:fe:00:00:01"}}
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        assert setup_cmds.cmd_pair(SimpleNamespace(host=None, device="tv1")) == 0
+    assert config_mod.load(cfg_path).device("tv1").mac == ["00:11:22:33:44:55"]
+
+
+def test_cmd_pair_fills_a_missing_mac_on_an_existing_device(monkeypatch, tmp_path, capsys):
+    cfg = config_mod.Config(devices=[config_mod.DeviceConfig(
+        id="tv1", host="127.0.0.1", ssl=False)])
+    cfg_path = tmp_path / "config.json"
+    config_mod.save(cfg, cfg_path)
+    monkeypatch.setattr(config_mod, "find_config", lambda: cfg_path)
+    with _ThreadTv() as tv:
+        tv.network_info = {"wiredInfo": {"macAddress": "a8:23:fe:00:00:01"}}
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        assert setup_cmds.cmd_pair(SimpleNamespace(host=None, device="tv1")) == 0
+    assert config_mod.load(cfg_path).device("tv1").mac == ["a8:23:fe:00:00:01"]
+    assert "restart lgtvc-daemon" in capsys.readouterr().out
+
+
+def test_cmd_pair_survives_a_tv_that_refuses_the_wol_setting(monkeypatch, tmp_path, capsys):
+    # #26 (older webOS): the settings write raised and crashed pairing after
+    # the key was already stored.
+    def refuse(tv):
+        tv.error_uris = {"system.notifications/createAlert": {"errorCode": -1000}}
+    rc, cfg = _pair_fresh(monkeypatch, tmp_path, refuse)
+    assert rc == 0
+    assert cfg.device("tv1") is not None
+    assert "couldn't enable the TV's 'Turn on via network'" in capsys.readouterr().out
+
+
+def test_cmd_pair_reports_an_unwritable_config(monkeypatch, tmp_path, capsys):
+    def deny(cfg, path):
+        raise PermissionError(path)
+    monkeypatch.setattr(config_mod, "save", deny)
+    target = tmp_path / "cfg" / "config.json"
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    monkeypatch.setattr(config_mod, "user_config_path", lambda: target)
+    with _ThreadTv() as tv:
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        assert setup_cmds.cmd_pair(
+            SimpleNamespace(host="127.0.0.1", device="tv1")) == 0
+    assert "re-run with sudo" in capsys.readouterr().out
+
+
+def test_cmd_pair_as_root_hands_the_key_to_the_daemon_user(monkeypatch, tmp_path):
+    # #26: after the daemon has run, systemd owns the state dir by the service
+    # user and won't re-chown files root adds inside it later.
+    state = tmp_path / "var-lib"
+    state.mkdir()
+    monkeypatch.setattr(config_mod, "SYSTEM_STATE", state)
+    monkeypatch.setattr(config_mod, "SYSTEM_CONFIG", tmp_path / "etc" / "config.json")
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    monkeypatch.setattr(setup_cmds, "PROC_ARP", tmp_path / "no-arp")
+    owner = SimpleNamespace(st_uid=1000, st_gid=1000)
+    real_stat = type(state).stat
+    monkeypatch.setattr(type(state), "stat", lambda self, **kw: (
+        owner if self == state else real_stat(self, **kw)))
+    chowned: list = []
+    monkeypatch.setattr(setup_cmds.os, "chown",
+                        lambda p, uid, gid: chowned.append((p, uid, gid)))
+    with _ThreadTv() as tv:
+        _patch_pair_env(monkeypatch, tmp_path, tv)
+        monkeypatch.setattr(setup_cmds.os, "geteuid", lambda: 0)
+        assert setup_cmds.cmd_pair(
+            SimpleNamespace(host="127.0.0.1", device="tv1")) == 0
+    assert chowned == [(state / "keys", 1000, 1000),
+                       (state / "keys" / "tv1.key", 1000, 1000)]
+
+
+def test_match_state_owner_leaves_a_root_owned_state_dir_alone(monkeypatch, tmp_path):
+    # daemon never started: its first start chowns the whole tree itself
+    monkeypatch.setattr(setup_cmds.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(config_mod, "SYSTEM_STATE",
+                        SimpleNamespace(stat=lambda: SimpleNamespace(st_uid=0, st_gid=0)))
+    monkeypatch.setattr(setup_cmds.os, "chown",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("chowned")))
+    setup_cmds._match_state_owner(tmp_path / "keys")
+
+
+def test_match_state_owner_is_a_noop_without_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(setup_cmds.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(setup_cmds.os, "chown",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("chowned")))
+    setup_cmds._match_state_owner(tmp_path / "keys")

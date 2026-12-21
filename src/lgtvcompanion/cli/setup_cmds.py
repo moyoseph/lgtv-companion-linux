@@ -6,12 +6,17 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .. import config as config_mod
 from ..ssap.handshake import KeyStore
+
+if TYPE_CHECKING:
+    from ..ssap.client import SsapClient
 
 DAEMON_UNIT = "lgtvc-daemon.service"
 SHUTDOWN_UNIT = "lgtvc-shutdown.service"
@@ -304,6 +309,93 @@ def _install_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def _match_state_owner(*paths: Path) -> None:
+    """Give files root just wrote under the system state dir to its owner.
+
+    Once the daemon has run, systemd's StateDirectory= has chowned the dir to
+    the service user — and because the top level then already matches, it never
+    re-chowns what's added inside later. A key saved by `sudo lgtvc setup pair`
+    after that stays root-only and the daemon can't read it (#26)."""
+    if os.geteuid() != 0:
+        return
+    try:
+        st = config_mod.SYSTEM_STATE.stat()
+    except OSError:
+        return
+    if st.st_uid == 0:
+        return   # daemon hasn't started yet; its first start chowns the tree
+    for p in paths:
+        try:
+            os.chown(p, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+
+
+URI_NETWORK_INFO = "com.webos.service.connectionmanager/getinfo"
+PROC_ARP = Path("/proc/net/arp")
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+
+def _norm_mac(mac: object) -> str | None:
+    if not isinstance(mac, str):
+        return None
+    mac = mac.strip().lower().replace("-", ":")
+    if not _MAC_RE.match(mac) or mac == "00:00:00:00:00:00":
+        return None
+    return mac
+
+
+def _arp_mac(host: str) -> str | None:
+    """The kernel neighbour-table entry for `host` (Linux; same LAN only)."""
+    try:
+        lines = PROC_ARP.read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        cols = line.split()
+        # IP address, HW type, Flags, HW address, Mask, Device; 0x2 = complete
+        if len(cols) >= 4 and cols[0] == host and int(cols[2], 16) & 0x2:
+            return _norm_mac(cols[3])
+    return None
+
+
+def _reported_macs(node: object) -> list[tuple[bool, str]]:
+    """Every `macAddress` in a getinfo reply (wired and Wi-Fi sections; the
+    exact nesting varies by webOS version), flagged if its section is the
+    connected interface."""
+    out: list[tuple[bool, str]] = []
+    if isinstance(node, dict):
+        mac = _norm_mac(node.get("macAddress"))
+        if mac:
+            out.append(("connected" in (node.get("state"), node.get("status")), mac))
+        for value in node.values():
+            out.extend(_reported_macs(value))
+    elif isinstance(node, list):
+        for value in node:
+            out.extend(_reported_macs(value))
+    return out
+
+
+async def _tv_macs(client: SsapClient, host: str) -> list[str]:
+    """The TV's MAC address(es) for Wake-on-LAN. Asked from the TV first (the
+    connected interface first); failing that, read from the neighbour table —
+    we've just talked to the TV, so on the same LAN its entry is fresh."""
+    from ..ssap.client import SsapError
+    try:
+        info = await client.request(URI_NETWORK_INFO)
+    except (SsapError, ConnectionError, TimeoutError):
+        info = {}
+    macs: list[str] = []
+    for _, mac in sorted(_reported_macs(info), key=lambda f: not f[0]):
+        if mac not in macs:
+            macs.append(mac)
+    if not macs:
+        arp = _arp_mac(host)
+        if arp:
+            macs.append(arp)
+    return macs
+
+
 def cmd_import_legacy(args: argparse.Namespace) -> int:
     legacy = Path(args.legacy_dir)
     if not legacy.exists():
@@ -315,6 +407,7 @@ def cmd_import_legacy(args: argparse.Namespace) -> int:
     if client_key:
         store = KeyStore(config_mod.SYSTEM_STATE / "keys")
         store.save(cfg.devices[0].id, client_key)
+        _match_state_owner(store.directory, store.path(cfg.devices[0].id))
         print(f"client key copied to {store.path(cfg.devices[0].id)}")
     else:
         print("no legacy client.key found — run: lgtvc setup pair")
@@ -335,6 +428,7 @@ def cmd_import_windows(args: argparse.Namespace) -> int:
     store = KeyStore(state / "keys")
     for device_id, key in keys.items():
         store.save(device_id, key)
+        _match_state_owner(store.directory, store.path(device_id))
         print(f"session key imported for {device_id}")
     if not keys:
         print("no session keys in the file — run: lgtvc setup pair")
@@ -367,7 +461,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
         sys.exit("no config found — pass --host <tv-ip>")
 
     async def do_pair() -> None:
-        from ..ssap.client import SsapClient
+        nonlocal dirty
+        from ..ssap.client import SsapClient, SsapError
         store = KeyStore((config_mod.SYSTEM_STATE if os.geteuid() == 0
                           else config_mod.user_state_path()) / "keys")
         client = SsapClient(
@@ -377,13 +472,33 @@ def cmd_pair(args: argparse.Namespace) -> int:
                 "→ Approve the connection on the TV (press OK on the prompt)…"))
         await client.connect(pairing=True)
         print(f"paired; key stored for device {device.id!r}")
-        if cfg is not None and dirty:
-            config_mod.save(cfg, target)
-            print(f"wrote {target}")
+        _match_state_owner(store.directory, store.path(device.id))
         try:
+            entry = cfg.device(device.id) if cfg is not None else None
+            if entry is not None and not entry.mac:
+                entry.mac = await _tv_macs(client, device.host)
+                if entry.mac:
+                    dirty = True
+                    print(f"TV MAC address: {', '.join(entry.mac)} (for Wake-on-LAN)")
+                else:
+                    print("couldn't read the TV's MAC address — add it as \"mac\" "
+                          "in the config, or Wake-on-LAN can't power the TV on")
+            if cfg is not None and dirty:
+                try:
+                    config_mod.save(cfg, target)
+                    print(f"wrote {target}")
+                    if cfg_path is not None:
+                        print("restart lgtvc-daemon to pick up the change")
+                except PermissionError:
+                    print(f"can't write {target} — re-run with sudo to save the device")
             from ..ssap.luna import enable_tv_wol
-            await enable_tv_wol(client)
-            print("enabled the TV's 'Turn on via network' (WoL) setting")
+            try:
+                await enable_tv_wol(client)
+                print("enabled the TV's 'Turn on via network' (WoL) setting")
+            except (SsapError, ConnectionError, TimeoutError) as e:
+                # older webOS refuses the settings write; pairing still worked
+                print(f"couldn't enable the TV's 'Turn on via network' setting "
+                      f"({e}) — turn it on in the TV's network settings")
         finally:
             await client.close()
 

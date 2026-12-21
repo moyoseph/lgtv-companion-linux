@@ -37,6 +37,7 @@ class FakeTv:
     # in error_uris payloads, the special key "_error_text" overrides the
     # frame-level "error" string (default "injected") — for testing text-matched
     # errors like "401 insufficient permissions".
+    network_info: dict = field(default_factory=dict)  # connectionmanager/getinfo reply
     luna_calls: list = field(default_factory=list)   # captured createAlert payloads
     requests: list = field(default_factory=list)     # every (uri, payload)
     button_frames: list = field(default_factory=list)  # pointer-socket frames
@@ -172,6 +173,8 @@ class FakeTv:
             resp = {"returnValue": True, "mute": payload.get("mute")}
         elif uri == "audio/setVolume":
             resp = {"returnValue": True, "volume": payload.get("volume")}
+        elif uri == "com.webos.service.connectionmanager/getinfo":
+            resp = {"returnValue": True, **self.network_info}
         elif uri == "settings/getSystemSettings":
             resp = {"returnValue": True, "settings": {"backlight": "80"}}
         elif uri == POINTER_SOCKET_URI:

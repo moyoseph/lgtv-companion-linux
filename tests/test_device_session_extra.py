@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from lgtvcompanion.config import DeviceConfig
 from lgtvcompanion.daemon import devices as devices_mod
 from lgtvcompanion.daemon.devices import DeviceSession
@@ -304,3 +306,38 @@ async def test_execute_unhandled_kind_raises(tv, tmp_path):
     with pytest.raises(ValueError, match="cannot execute"):
         await s.execute(lookup("idle"), [])   # META reaches execute -> final raise
     await s.disconnect()
+
+
+async def test_connect_drops_a_socket_that_predates_a_suspend(tv, tmp_path, monkeypatch):
+    # #20: a keepalive socket that crossed a suspend still reads "connected"
+    # until its reader notices, so reusing it skipped the retry/WoL loop and
+    # the resume power-on died with "connection lost". A jump in the suspend
+    # clock since connect must force a fresh connection.
+    clock = [0.0]
+    monkeypatch.setattr(devices_mod, "suspended_seconds", lambda: clock[0])
+    tv.power_state = "Active"
+    s = make_session(tv, tmp_path)
+    await s.connect()
+    first = s.client
+    await s.connect()                           # no suspend -> reused
+    assert s.client is first and tv.registered_clients == 1
+    clock[0] = 120.0                            # machine slept for two minutes
+    assert await s.power_on() == "Active"
+    assert s.client is not first and first.connected is False
+    assert tv.registered_clients == 2
+    await s.connect()                           # re-armed: no reconnect loop
+    assert tv.registered_clients == 2
+    await s.disconnect()
+
+
+async def test_failed_power_off_drops_the_session(tv, tmp_path):
+    # #20: a power-off that raises must not leave its socket for the next
+    # power-on to trust.
+    from lgtvcompanion.ssap.client import SsapError
+    from lgtvcompanion.ssap.power import URI_TURN_OFF
+    tv.power_state = "Active"
+    tv.error_uris = {URI_TURN_OFF: {"errorCode": -1000}}
+    s = make_session(tv, tmp_path)
+    with pytest.raises(SsapError):
+        await s.power_off()
+    assert s.client.connected is False
