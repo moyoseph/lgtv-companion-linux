@@ -343,8 +343,20 @@ def cmd_import_windows(args: argparse.Namespace) -> int:
 
 def cmd_pair(args: argparse.Namespace) -> int:
     cfg_path = config_mod.find_config()
+    target = cfg_path or (config_mod.SYSTEM_CONFIG if os.geteuid() == 0
+                          else config_mod.user_config_path())
+    cfg: config_mod.Config | None = None
+    dirty = False
     if args.host:
         device = config_mod.DeviceConfig(id=args.device, host=args.host)
+        cfg = config_mod.load(cfg_path) if cfg_path else config_mod.Config()
+        existing = cfg.device(device.id)
+        if existing is None:
+            cfg.devices.append(device)
+            dirty = True
+        elif existing.host != args.host:
+            existing.host = args.host
+            dirty = True
     elif cfg_path:
         cfg = config_mod.load(cfg_path)
         found = cfg.device(args.device) or (cfg.devices[0] if cfg.devices else None)
@@ -365,6 +377,9 @@ def cmd_pair(args: argparse.Namespace) -> int:
                 "→ Approve the connection on the TV (press OK on the prompt)…"))
         await client.connect(pairing=True)
         print(f"paired; key stored for device {device.id!r}")
+        if cfg is not None and dirty:
+            config_mod.save(cfg, target)
+            print(f"wrote {target}")
         try:
             from ..ssap.luna import enable_tv_wol
             await enable_tv_wol(client)
