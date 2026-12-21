@@ -104,7 +104,8 @@ class GlobalConfig:
     on_unlock: str = "none"                 # none | on (on session unlock)
     # handle suspend/resume/shutdown inside the daemon via logind signals
     # (user-mode installs, where system sleep/poweroff oneshot units aren't
-    # available); system installs leave this false and use the oneshot units
+    # available; also Wi-Fi system installs, where the network can be down
+    # before the sleep unit runs); system installs otherwise use the oneshots
     daemon_power_events: bool = False
     external_api: bool = True
     log_level: str = "info"

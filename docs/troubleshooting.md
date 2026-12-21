@@ -128,6 +128,28 @@ Note: `rtcwake -m mem` is a raw kernel suspend that **bypasses**
 logind/`sleep.target`, so it won't trigger the unit. To test the real path use
 `rtcwake -m no -s 90 && systemctl suspend`.
 
+## On Wi-Fi the TV stays on at suspend (`lgtvc-sleep` logs `already-off`)
+
+By the time a `Before=sleep.target` unit runs, NetworkManager may already have
+taken the Wi-Fi connection down for the suspend, so `lgtvc-sleep` can't reach
+the TV and reads that as "already off". Wired PCs aren't affected.
+
+Fix: let the daemon handle suspend/resume itself. It takes a logind delay
+inhibitor and sends the power-off as soon as the suspend is announced, while
+the network is still up. Set this in the config (system installs:
+`/etc/lgtv-companion/config.json`), then restart the daemon:
+
+```json
+"global": { "daemon_power_events": true }
+```
+
+```sh
+sudo systemctl restart lgtvc-daemon
+```
+
+`lgtvc-sleep` can stay enabled — its requests join the daemon's in-flight
+ones — or be disabled with `sudo systemctl disable lgtvc-sleep`.
+
 ## The TV stays on when I shut down / powers off on reboot
 
 Reboot-vs-shutdown is deterministic via the `lgtvc-shutdown` unit

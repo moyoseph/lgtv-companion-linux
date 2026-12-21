@@ -20,6 +20,7 @@ from ..ssap.handshake import KeyStore
 from ..ssap.input_socket import send_buttons
 from ..ssap.luna import luna_send, set_system_setting
 from ..ssap.wol import send_wol
+from .suspendclock import SUSPEND_JUMP, suspended_seconds
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class DeviceSession:
         self.auto_enabled = True   # -autodisable flips this until restart
         self.power_state = "Unknown"  # last observed; surfaced in `status` for MQTT/HA
         self.client = self._new_client()
+        self._client_epoch = suspended_seconds()   # suspend clock at connect time
         self._keepalive: asyncio.Task | None = None
         self._lock = asyncio.Lock()
         # Coalesce duplicate high-level operations: a second poweron while one
@@ -86,7 +88,15 @@ class DeviceSession:
         re-sending on every attempt just floods the LAN with broadcasts."""
         async with self._lock:
             if self.client.connected:
-                return
+                if suspended_seconds() - self._client_epoch <= SUSPEND_JUMP:
+                    return
+                # The socket was opened before a suspend: the TV's end is gone,
+                # but our reader may not have noticed yet. Reusing it skips the
+                # retry/WoL loop below and the request just dies with
+                # "connection lost" (#20) — drop it and connect for real.
+                log.info("%s: connection predates a suspend — reconnecting",
+                         self.cfg.id)
+                await self.client.close()
             attempts = attempts or self.cfg.retry_attempts
             if wake:
                 self._wol()
@@ -95,6 +105,7 @@ class DeviceSession:
                 try:
                     self.client = self._new_client()
                     await self.client.connect()
+                    self._client_epoch = suspended_seconds()
                     return
                 except KeyRejected:
                     raise
@@ -199,16 +210,20 @@ class DeviceSession:
             return "dry-run"
         if not await self.try_connect_quick():
             return "already-off"
-        done = await power.power_off(
-            self.client,
-            source_hdmi_input=self.cfg.source_hdmi_input,
-            check_hdmi_input=self.cfg.check_hdmi_input_when_powering_off,
-            standby_mode=self.cfg.standby_mode,
-            force=force,
-        )
+        try:
+            done = await power.power_off(
+                self.client,
+                source_hdmi_input=self.cfg.source_hdmi_input,
+                check_hdmi_input=self.cfg.check_hdmi_input_when_powering_off,
+                standby_mode=self.cfg.standby_mode,
+                force=force,
+            )
+        finally:
+            # also on failure: a half-dead socket left behind would be reused
+            # by the next power-on (#20)
+            await self.disconnect()
         if done:
             self.power_state = "Active Standby"
-        await self.disconnect()
         return "off" if done else "refused-wrong-input"
 
     async def _blank(self) -> str:
