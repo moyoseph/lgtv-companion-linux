@@ -712,3 +712,72 @@ def test_match_state_owner_is_a_noop_without_root(monkeypatch, tmp_path):
     monkeypatch.setattr(setup_cmds.os, "chown",
                         lambda *a: (_ for _ in ()).throw(AssertionError("chowned")))
     setup_cmds._match_state_owner(tmp_path / "keys")
+
+
+def _suspend_network_env(monkeypatch, tmp_path, *, kind="ethernet", wol="default",
+                         uuid="uuid-1", routes='[{"dev": "testnic0"}]'):
+    cfg_path = tmp_path / "config.json"
+    config_mod.save(config_mod.Config(
+        devices=[config_mod.DeviceConfig(id="tv1", host="127.0.0.1")]), cfg_path)
+    monkeypatch.setattr(config_mod, "find_config", lambda: cfg_path)
+    answers = {"route": routes, "GENERAL.TYPE": kind, "GENERAL.CON-UUID": uuid,
+               "802-3-ethernet.wake-on-lan": wol}
+    monkeypatch.setattr(setup_cmds, "_query", lambda cmd: next(
+        v for k, v in answers.items() if k in cmd))
+    ran: list = []
+    monkeypatch.setattr(setup_cmds, "_run", lambda cmd, check=True: ran.append(cmd))
+    return ran
+
+
+@pytest.mark.parametrize("wol, shown", [
+    ("default", "off"), ("ignore", "off"), ("", "off"), ("magic", "on")])
+def test_suspend_network_prints_state(monkeypatch, tmp_path, capsys, wol, shown):
+    ran = _suspend_network_env(monkeypatch, tmp_path, wol=wol)
+    assert setup_cmds.main(["suspend-network"]) == 0
+    assert capsys.readouterr().out.strip() == shown
+    assert ran == []
+
+
+@pytest.mark.parametrize("state, value", [("on", "magic"), ("off", "default")])
+def test_suspend_network_sets_wol_and_reconnects(monkeypatch, tmp_path, state, value):
+    ran = _suspend_network_env(monkeypatch, tmp_path)
+    assert setup_cmds.main(["suspend-network", state]) == 0
+    assert ran == [
+        ["nmcli", "connection", "modify", "uuid-1",
+         "802-3-ethernet.wake-on-lan", value],
+        ["nmcli", "connection", "up", "uuid-1"]]
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"kind": "wifi"}, "daemon_power_events"),
+    ({"uuid": ""}, "no active NetworkManager connection"),
+    ({"routes": "[]"}, "no network route")])
+def test_suspend_network_refuses_unsupported_links(monkeypatch, tmp_path, env, message):
+    ran = _suspend_network_env(monkeypatch, tmp_path, **env)
+    with pytest.raises(SystemExit, match=message):
+        setup_cmds.main(["suspend-network", "on"])
+    assert ran == []
+
+
+def test_suspend_network_nmcli_failure_is_readable(monkeypatch, tmp_path):
+    _suspend_network_env(monkeypatch, tmp_path)
+
+    def fail(cmd, check=True):
+        raise subprocess.CalledProcessError(4, cmd)
+    monkeypatch.setattr(setup_cmds, "_run", fail)
+    with pytest.raises(SystemExit, match="sudo"):
+        setup_cmds.main(["suspend-network", "on"])
+
+
+def test_suspend_network_needs_a_device(monkeypatch):
+    monkeypatch.setattr(config_mod, "find_config", lambda: None)
+    with pytest.raises(SystemExit, match="no device configured"):
+        setup_cmds.main(["suspend-network"])
+
+
+def test_query_reports_missing_tool_and_failure():
+    assert setup_cmds._query([sys.executable, "-c", "print('ok')"]) == "ok"
+    with pytest.raises(SystemExit, match="not found"):
+        setup_cmds._query(["lgtvc-no-such-tool"])
+    with pytest.raises(SystemExit, match="boom"):
+        setup_cmds._query([sys.executable, "-c", "import sys; sys.exit('boom')"])

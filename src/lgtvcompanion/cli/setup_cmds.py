@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -607,6 +608,70 @@ def cmd_offline_mode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _query(cmd: list[str]) -> str:
+    """Run a read-only command and return its output; exit readably on failure."""
+    try:
+        return subprocess.run(cmd, check=True, capture_output=True, text=True,
+                              env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+    except FileNotFoundError:
+        sys.exit(f"{cmd[0]} not found (this command needs NetworkManager and iproute2)")
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{' '.join(cmd)} failed: {(e.stderr or '').strip()}")
+
+
+def _wired_connection(host: str) -> tuple[str, str]:
+    """(interface, NetworkManager connection UUID) of the wired link to `host`."""
+    try:
+        addr = socket.gethostbyname(host)
+    except OSError as e:
+        sys.exit(f"can't resolve {host}: {e}")
+    routes = json.loads(_query(["ip", "-j", "route", "get", addr]) or "[]")
+    iface = routes[0].get("dev") if routes else None
+    if not iface:
+        sys.exit(f"no network route to {host}")
+    kind = _query(["nmcli", "-g", "GENERAL.TYPE", "device", "show", iface])
+    if kind != "ethernet":
+        sys.exit(f"{iface} is {kind or 'unknown'}, not wired Ethernet. For Wi-Fi, "
+                 "set global.daemon_power_events (see docs/troubleshooting.md)")
+    uuid = _query(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", iface])
+    if not uuid:
+        sys.exit(f"{iface} has no active NetworkManager connection")
+    return iface, uuid
+
+
+def cmd_suspend_network(args: argparse.Namespace) -> int:
+    """Keep the wired link up during suspend so lgtvc-sleep can reach the TV.
+
+    NetworkManager takes interfaces down as soon as a suspend is announced,
+    before any Before=sleep.target unit runs, but skips those that have
+    Wake-on-LAN enabled. So this toggles Wake-on-LAN on the PC's connection."""
+    cfg_path = config_mod.find_config()
+    devices = config_mod.load(cfg_path).devices if cfg_path else []
+    if not devices:
+        sys.exit("no device configured — run: lgtvc setup pair --host <tv-ip>")
+    iface, uuid = _wired_connection(devices[0].host)
+    prop = "802-3-ethernet.wake-on-lan"
+    current = _query(["nmcli", "-g", prop, "connection", "show", uuid])
+    if args.state is None:
+        print("off" if current in ("", "default", "ignore") else "on")
+        return 0
+    try:
+        _run(["nmcli", "connection", "modify", uuid, prop,
+              "magic" if args.state == "on" else "default"])
+        print(f"reconnecting {iface} (the network drops briefly)")
+        _run(["nmcli", "connection", "up", uuid])
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"nmcli failed (exit {e.returncode}); try again with sudo")
+    if args.state == "on":
+        wakeup = Path(f"/sys/class/net/{iface}/device/power/wakeup")
+        if wakeup.exists() and wakeup.read_text().strip() != "enabled":
+            print(f"warning: {iface} does not report Wake-on-LAN as enabled; the "
+                  "driver may not support it, and the link may still drop on suspend")
+        print("note: a magic packet from the LAN can now wake this PC")
+    print(f"suspend-network = {args.state}")
+    return 0
+
+
 def cmd_steam_controller(args: argparse.Namespace) -> int:
     """Toggle steam_controller: detect Steam Controller input over hidraw, so it
     keeps the TV awake in gamescope where Steam claims the controller and no
@@ -765,6 +830,12 @@ def main(argv: list[str]) -> int:
     p.add_argument("state", nargs="?", choices=["on", "off"],
                    help="omit to print the current state")
     p.set_defaults(func=cmd_offline_mode)
+
+    p = sub.add_parser("suspend-network",
+                       help="keep wired Ethernet up on suspend so the TV can be turned off")
+    p.add_argument("state", nargs="?", choices=["on", "off"],
+                   help="omit to print the current state")
+    p.set_defaults(func=cmd_suspend_network)
 
     p = sub.add_parser("steam-controller",
                        help="detect Steam Controller input in gamescope (hidraw)")

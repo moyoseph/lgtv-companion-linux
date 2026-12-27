@@ -5,7 +5,18 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+- **`lgtvc setup suspend-network on|off`** keeps a wired NetworkManager
+  connection up during suspend, by enabling Wake-on-LAN on the PC's connection,
+  so `lgtvc-sleep` can still reach the TV. Off unless you turn it on.
+
+### Fixed
+- **A power-off or blank without a network route no longer reports
+  `already-off`.** It returns `no-network` and logs a warning, because the TV
+  may still be on.
+
+### Docs
+- Troubleshooting: wired PCs can also lose the network before `lgtvc-sleep` runs.
 
 ## [0.2.9] — 2026-12-21
 

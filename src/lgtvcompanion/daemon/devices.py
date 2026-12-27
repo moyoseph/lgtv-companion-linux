@@ -20,6 +20,7 @@ from ..ssap.handshake import KeyStore
 from ..ssap.input_socket import send_buttons
 from ..ssap.luna import luna_send, set_system_setting
 from ..ssap.wol import send_wol
+from .network import _has_route
 from .suspendclock import SUSPEND_JUMP, suspended_seconds
 
 log = logging.getLogger(__name__)
@@ -131,6 +132,17 @@ class DeviceSession:
         except (ConnectionError, KeyRejected):
             return False
 
+    async def _unreachable_result(self) -> str:
+        """Why a quick connect failed. Without a route to the TV its state is
+        unknown, so don't claim it is off: on suspend NetworkManager can take
+        the link down before lgtvc-sleep runs, leaving the TV on."""
+        if await asyncio.to_thread(_has_route, self.cfg.host):
+            return "already-off"
+        log.warning("%s: no network route to the TV, so it may still be on. "
+                    "If this happens on suspend, see `lgtvc setup "
+                    "suspend-network`", self.cfg.id)
+        return "no-network"
+
     async def disconnect(self) -> None:
         self.stop_keepalive()
         await self.client.close()
@@ -209,7 +221,7 @@ class DeviceSession:
                      self.cfg.id, self.cfg.check_hdmi_input_when_powering_off)
             return "dry-run"
         if not await self.try_connect_quick():
-            return "already-off"
+            return await self._unreachable_result()
         try:
             done = await power.power_off(
                 self.client,
@@ -231,7 +243,7 @@ class DeviceSession:
             log.info("[dry-run] %s: would BLANK screen", self.cfg.id)
             return "dry-run"
         if not await self.try_connect_quick():
-            return "already-off"
+            return await self._unreachable_result()
         done = await power.blank_screen(
             self.client,
             source_hdmi_input=self.cfg.source_hdmi_input,

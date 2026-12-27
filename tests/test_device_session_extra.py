@@ -341,3 +341,15 @@ async def test_failed_power_off_drops_the_session(tv, tmp_path):
     with pytest.raises(SsapError):
         await s.power_off()
     assert s.client.connected is False
+
+
+@pytest.mark.parametrize("action", ["power_off", "blank"])
+async def test_no_route_is_not_reported_as_off(tmp_path, monkeypatch, caplog, action):
+    monkeypatch.setattr(devices_mod, "_has_route", lambda host: False)
+    store = KeyStore(tmp_path / "keys")
+    store.save("tv1", VALID_KEY)
+    cfg = DeviceConfig(id="tv1", host="127.0.0.1", ssl=False, retry_attempts=1,
+                       backoff_base=0.01, backoff_max=0.01, timeout=0.3)
+    s = DeviceSession(cfg, store)   # default port, nothing listening
+    assert await getattr(s, action)() == "no-network"
+    assert "may still be on" in caplog.text
