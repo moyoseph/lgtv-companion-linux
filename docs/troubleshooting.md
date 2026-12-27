@@ -128,11 +128,25 @@ Note: `rtcwake -m mem` is a raw kernel suspend that **bypasses**
 logind/`sleep.target`, so it won't trigger the unit. To test the real path use
 `rtcwake -m no -s 90 && systemctl suspend`.
 
-## On Wi-Fi the TV stays on at suspend (`lgtvc-sleep` logs `already-off`)
+## The TV stays on at suspend (`lgtvc-sleep` logs `no-network`)
 
-By the time a `Before=sleep.target` unit runs, NetworkManager may already have
-taken the Wi-Fi connection down for the suspend, so `lgtvc-sleep` can't reach
-the TV and reads that as "already off". Wired PCs aren't affected.
+Versions up to 0.2.9 log `already-off` instead. By the time a
+`Before=sleep.target` unit runs, NetworkManager may already have taken the
+connection down for the suspend, so `lgtvc-sleep` can't reach the TV. This can
+happen on both wired and Wi-Fi PCs.
+
+### Wired
+
+```sh
+sudo lgtvc setup suspend-network on     # or: off  (no arg prints the state)
+```
+
+NetworkManager leaves interfaces with Wake-on-LAN enabled up during suspend, so
+this enables it on the PC's wired connection. The network drops briefly while
+the connection restarts. Afterwards a magic packet from your LAN can also wake
+the PC. `off` resets the setting to NetworkManager's default.
+
+### Wi-Fi
 
 Fix: let the daemon handle suspend/resume itself. It takes a logind delay
 inhibitor and sends the power-off as soon as the suspend is announced, while
